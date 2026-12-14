@@ -1,0 +1,11 @@
+# AEM pages to check - one full page URL per line.
+# Lines starting with # are ignored.
+#
+# Example of the format (not a real page):
+# https://www.example.com/en/guides/sample-page.html
+#
+# Paste your first URL on the empty line below:
+http://134.209.155.217/content/guide/consumer/monitor/sw272/en/copyright.html
+http://134.209.155.217/content/guide/consumer/monitor/gw2291/en/copyright.html
+http://134.209.155.217/content/guide/consumer/projector/gv32/en/copyright-disclaimer.html
+http://134.209.155.217/content/guide/consumer/monitor-accessory/gr10/en/copyright-and-disclaimer.html
