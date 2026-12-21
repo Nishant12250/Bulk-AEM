@@ -6,7 +6,8 @@
   "type": "commonjs",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:checks": "playwright test --config playwright.checks.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.66.0",

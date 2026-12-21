@@ -2,6 +2,10 @@ import type { CDPSession, Page } from '@playwright/test';
 
 const SUBMIT_WAIT_MS = 20_000;
 
+/** Paths of login pages. */
+export const LOGIN_PATH =
+  /\/(login|log-in|signin|sign-in|sso|saml_login|j_security_check)(\.[^/]*)?(\/|$)/i;
+
 /**
  * signed-in: the login form was accepted.
  * manual:    automatic login is not possible here, but a person may sign in on this page.

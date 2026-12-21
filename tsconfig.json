@@ -15,8 +15,10 @@
   },
   "include": [
     "playwright.config.ts",
+    "playwright.checks.config.ts",
     "pages/**/*.ts",
     "utils/**/*.ts",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "checks/**/*.ts"
   ]
 }

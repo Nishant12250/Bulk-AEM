@@ -3,7 +3,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Reporter } from '@playwright/test/reporter';
-import { REPORT_FILE } from './htmlReport';
+import { excelFile } from './excelReport';
+import { runReportFile } from './reportFile';
 
 /** The report opens in the Edge profile signed in with this account. */
 const EDGE_PROFILE_EMAIL = 'nishant.chauhan@hashouttech.com';
@@ -17,17 +18,20 @@ const EDGE_PROFILE_FOLDER = '';
 
 /** Runs in the main Playwright process, so it also works when the test fails or is stopped. */
 export default class OpenReport implements Reporter {
-  private readonly startedAt = Date.now();
-
+  /** Called once, after all workers have finished and CombinedReport has written the final report. */
   async onEnd(): Promise<void> {
-    if (!existsSync(REPORT_FILE) || statSync(REPORT_FILE).mtimeMs < this.startedAt) {
-      console.log('\nNo HTML report was written, because the test could not start. See the error above.');
+    if (process.argv.includes('--list')) return;
+    // The file was chosen for this run in globalSetup, so it is never an earlier run's report.
+    const file = runReportFile();
+    if (file === undefined || !existsSync(file) || statSync(file).size === 0) {
+      console.log('\nNo HTML report was written, because the run could not start. See the error above.');
       return;
     }
 
-    console.log(`\nHTML report: ${REPORT_FILE}`);
+    console.log(`\nHTML report for this run: ${file}`);
+    if (existsSync(excelFile(file))) console.log(`Excel file for this run:  ${excelFile(file)}`);
     try {
-      const folder = await openInEdge(REPORT_FILE);
+      const folder = await openInEdge(file);
       console.log(`Opening it in Edge profile "${folder}".`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

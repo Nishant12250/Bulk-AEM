@@ -5,7 +5,8 @@
 # https://www.example.com/en/guides/sample-page.html
 #
 # Paste your first URL on the empty line below:
-http://134.209.155.217/content/guide/consumer/monitor/sw272/en/copyright.html
-http://134.209.155.217/content/guide/consumer/monitor/gw2291/en/copyright.html
-http://134.209.155.217/content/guide/consumer/projector/gv32/en/copyright-disclaimer.html
-http://134.209.155.217/content/guide/consumer/monitor-accessory/gr10/en/copyright-and-disclaimer.html
+https://staging-guide.benq.com/content/guide/education/ifp-software/ams/en/introduction.html
+https://staging-guide.benq.com/content/guide/education/ifp-software/ams/en/introduction.html
+https://staging-guide.benq.com/consumer/monitor-software/aqcolor-pilot/en/backing-up-icc-profiles-to-cloud-storage.html
+https://staging-guide.benq.com/content/guide/consumer/monitor-arm/bdl_um_v1-00/en/copyright-disclaimer.html
+https://staging-guide.benq.com/content/guide/consumer/monitor/bl2291/en/copyright-and-disclaimer.html

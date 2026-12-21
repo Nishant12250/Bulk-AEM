@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test';
-import { comparablePath, type AemPage } from './AemPage';
+import { readTopicBody } from './guideContent';
+import { comparablePath, languageFolder } from '../utils/guideUrl';
+import { AemPage, PageError } from './AemPage';
 
 /** The centre container with the topic's heading, text and images. Images are scanned only inside it. */
 export const TOPIC_CONTAINER = 'main#section-topic';
@@ -7,6 +9,8 @@ const TOPIC_HEADING = `${TOPIC_CONTAINER} #topic-title`;
 const TOPIC_BODY = `${TOPIC_CONTAINER} .topic-renderer__content`;
 /** The guide's own Next topic link, in the bar below the topic. */
 const NEXT_TOPIC = '.prev-next-topic__next-topic a';
+/** Every topic has this link, except the first one of the guide. */
+const PREVIOUS_TOPIC = '.prev-next-topic__pre-topic a[href]';
 /** The first breadcrumb is the guide, for example "RE04". The product name is used if there is none. */
 const GUIDE_NAMES = [`${TOPIC_CONTAINER} .cmp-breadcrumb__item`, '.cmp-search-hero__product-name'];
 const TABLE_OF_CONTENTS = '#cmp-navigation-wrapper a.cmp-navigation__item-link';
@@ -16,6 +20,8 @@ const COOKIE_POPUP = '.cmp-cookie-popup--cookie-consent';
 const COOKIE_ACCEPT = `${COOKIE_POPUP} .cmp-cookie-popup__button--accept-cookies`;
 
 const TOPIC_WAIT_MS = 60_000;
+/** A guide that starts with more labels than this is reported instead of guessed. */
+const MAX_SECTION_LABELS = 3;
 
 export interface Topic {
   heading: string;
@@ -27,7 +33,14 @@ export interface Topic {
 export interface TocEntry {
   title: string;
   url: string;
+  /** How many child topics the table of contents nests under it; undefined when that cannot be told. */
+  children?: number;
 }
+
+/** The guide's first topic, or why it could not be verified and which entry was tried, if any. */
+export type FirstTopicResult =
+  | { confirmed: true; topic: Topic; opened: boolean; entry: TocEntry; contents: TocEntry[] }
+  | { confirmed: false; reason: string; entry?: TocEntry };
 
 export type NextResult =
   | { result: 'moved'; topic: Topic }
@@ -44,10 +57,54 @@ export class GuideTopics {
   ) {}
 
   /** The topic on the open page, or undefined if the topic container cannot be found. */
-  async first(): Promise<Topic | undefined> {
-    const topic = await this.waitForTopic(() => true);
-    if (topic !== undefined) this.visited.push(topic);
-    return topic;
+  async current(): Promise<Topic | undefined> {
+    return this.waitForTopic(() => true);
+  }
+
+  /** Starts the walk at the topic that is open now. */
+  begin(topic: Topic): void {
+    this.visited.splice(0, this.visited.length, topic);
+  }
+
+  /**
+   * Opens the first topic in the table of contents, unless it is already open.
+   * It is confirmed only when its page shows a topic that has no Previous topic link.
+   */
+  async openFirst(supplied: Topic, contents: TocEntry[] | undefined): Promise<FirstTopicResult> {
+    if (contents === undefined) {
+      return { confirmed: false, reason: 'the guide has no table of contents that lists the supplied page' };
+    }
+    const path = (url: string) => comparablePath(new URL(url));
+
+    for (const [index, entry] of contents.slice(0, MAX_SECTION_LABELS + 1).entries()) {
+      const alreadyOpen = path(entry.url) === path(supplied.url);
+      let topic: Topic | undefined = supplied;
+      if (!alreadyOpen || index > 0) {
+        try {
+          await this.aemPage.open(entry.url);
+        } catch (error) {
+          // Without a browser or a sign-in, no other page can be opened either.
+          if (this.page.isClosed() || (error instanceof PageError && error.problem === 'SIGN-IN FAILED')) throw error;
+          // A section label only leads to one of its own topics, which is listed after it.
+          if (path(this.page.url()).startsWith(`${path(entry.url)}/`)) continue;
+          const why = (error instanceof Error ? error.message : String(error)).split('\n')[0];
+          return { confirmed: false, reason: `"${entry.title}" could not be opened: ${why}`, entry };
+        }
+        topic = await this.current();
+      }
+      // The page opened but shows no topic, so this entry is only a section label.
+      if (topic === undefined) continue;
+
+      // The bar with both links can be drawn slightly later than the topic.
+      const bar = this.page.locator(`${PREVIOUS_TOPIC}, ${NEXT_TOPIC}`).filter({ visible: true });
+      await bar.first().waitFor({ timeout: 3_000 }).catch(() => undefined);
+      if ((await this.page.locator(PREVIOUS_TOPIC).filter({ visible: true }).count()) > 0) {
+        const reason = `"${entry.title}" is first in the table of contents, but its page has a Previous topic link`;
+        return { confirmed: false, reason, entry };
+      }
+      return { confirmed: true, topic, opened: !alreadyOpen || index > 0, entry, contents: contents.slice(index) };
+    }
+    return { confirmed: false, reason: 'the first entries in the table of contents do not open a topic' };
   }
 
   /** Clicks Next topic and confirms that a topic not seen before is open and ready. */
@@ -101,22 +158,51 @@ export class GuideTopics {
     return undefined;
   }
 
-  /** The guide's table of contents, or undefined when it cannot be trusted for a comparison. */
-  async tableOfContents(): Promise<TocEntry[] | undefined> {
-    const entries = await this.page.locator(TABLE_OF_CONTENTS).evaluateAll((links) =>
-      (links as HTMLAnchorElement[]).map((link) => ({
-        title: (link.textContent ?? '').replace(/\s+/g, ' ').trim(),
-        url: link.href,
-      })),
+  /**
+   * The topics in the guide's table of contents, in order, or undefined when the open topic is not listed.
+   * Labels without a link, and links to another guide or language, are left out.
+   */
+  async tableOfContents(open: Topic): Promise<TocEntry[] | undefined> {
+    const links = await this.page.locator(TABLE_OF_CONTENTS).evaluateAll((elements) =>
+      (elements as HTMLAnchorElement[])
+        .filter((link) => !/^(#|$)/.test((link.getAttribute('href') ?? '').trim()))
+        .map((link) => {
+          const title = (link.textContent ?? '').replace(/\s+/g, ' ').trim();
+          // AEM marks each entry with its level. Without that, nesting cannot be trusted.
+          const item = link.closest('li');
+          if (item === null || !/(^|\s)cmp-navigation__item--level-\d/.test(item.className)) {
+            return { title, url: link.href };
+          }
+          const children = item.querySelectorAll(':scope > ul li, :scope > ol li').length;
+          // An expand arrow without nested entries means they are loaded later.
+          const arrow = item.querySelector(':scope > .cmp-navigation__item-container .cmp-navigation__item-arrow-icon');
+          return children === 0 && arrow !== null ? { title, url: link.href } : { title, url: link.href, children };
+        }),
     );
-    const paths = new Set(entries.map((entry) => comparablePath(new URL(entry.url))));
-    const start = this.visited[0];
-    const reliable =
-      entries.length > 1 &&
-      paths.size === entries.length &&
-      start !== undefined &&
-      paths.has(comparablePath(new URL(start.url)));
-    return reliable ? entries : undefined;
+    const page = new URL(open.url);
+    const folder = languageFolder(page);
+    if (folder === undefined) return undefined;
+
+    const entries = new Map<string, TocEntry>();
+    for (const link of links) {
+      if (!URL.canParse(link.url)) continue;
+      const url = new URL(link.url);
+      const path = comparablePath(url);
+      if (url.origin === page.origin && path.startsWith(folder) && !entries.has(path)) entries.set(path, link);
+    }
+    return entries.has(comparablePath(page)) ? [...entries.values()] : undefined;
+  }
+
+  /**
+   * True when the open topic has a visible heading and nothing else. Shared UI is ignored.
+   * Whether it has child topics is not part of this check.
+   */
+  async isHeadingOnly(): Promise<boolean> {
+    const container = this.page.locator(TOPIC_CONTAINER);
+    if ((await container.count()) !== 1) return false;
+    // readTopicBody is sent to the page as it is, so it must not call other functions of this project.
+    const body = await container.evaluate(readTopicBody, { heading: TOPIC_HEADING, body: TOPIC_BODY });
+    return body.headingVisible && body.content === '';
   }
 
   /**
@@ -140,7 +226,7 @@ export class GuideTopics {
     } catch {
       return 'the cookie popup stayed open after Accept all was clicked';
     }
-    console.log('  Cookie popup: Accept all clicked, popup closed.');
+    this.aemPage.log('Cookie popup: Accept all clicked, popup closed.');
     return undefined;
   }
 

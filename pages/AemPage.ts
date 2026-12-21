@@ -1,15 +1,18 @@
 import type { Frame, Page, Request } from '@playwright/test';
-import type { ImageInfo, PdfInfo } from '../utils/assetRules';
+import { isAllowedUrl, notChecked, type ImageInfo, type PdfInfo } from '../utils/assetRules';
+import type { Availability } from '../utils/availability';
+import { comparablePath } from '../utils/guideUrl';
+import type { LoginGate } from '../utils/loginGate';
 import type { LoginSettings } from '../utils/loginSettings';
-import { logIn } from './AemLogin';
+import { LOGIN_PATH, logIn } from './AemLogin';
+import { AssetProbe, type AssetLimits } from './AssetProbe';
 import { readImages } from './guideContent';
 
 const SIGN_IN_LIMIT_MS = 10 * 60_000;
 const IMAGE_WAIT_MS = 15_000;
 const MAX_SCROLL_STEPS = 300;
-
-const LOGIN_PATH =
-  /\/(login|log-in|signin|sign-in|sso|saml_login|j_security_check)(\.[^/]*)?(\/|$)/i;
+/** How often a page is opened again when another navigation of the same tab interrupted it. */
+const MAX_INTERRUPTIONS = 2;
 
 export type PageProblem = 'SIGN-IN FAILED' | 'LOAD FAILED';
 
@@ -30,18 +33,26 @@ export class PageError extends Error {
  */
 export class AemPage {
   private lastStatus = 0;
-  private readonly imageErrors = new Map<string, string>();
-  /** Images downloaded at any time in this run; later pages may reuse them from the cache. */
+  /** The latest HTTP status of each image the browser requested. */
+  private readonly imageStatuses = new Map<string, number>();
+  private readonly probe: AssetProbe;
+  /** Images downloaded at any time in this browser session; later pages may reuse them from the cache. */
   private readonly loadedImages = new Set<string>();
   private readonly downloadedOnPage = new Set<string>();
 
-  /** Automatic login is tried once per run, so a wrong password cannot lock the account. */
+  /** Automatic login is tried once per page. LoginGate makes sure a wrong password is sent once per run. */
   private autoLoginTried = false;
 
   constructor(
     private readonly page: Page,
     private readonly login: LoginSettings,
+    private readonly loginGate: LoginGate,
+    /** Names the guide in the terminal, because several workers print at the same time. */
+    private readonly label: string,
+    assetLimits: Partial<AssetLimits> = {},
   ) {
+    this.probe = new AssetProbe(page, (url) => this.imageStatuses.get(withoutHash(url)), assetLimits);
+
     // Remember the HTTP status of the latest main page, including pages
     // the user opens while signing in.
     page.on('response', (response) => {
@@ -50,8 +61,10 @@ export class AemPage {
         this.lastStatus = response.status();
       }
       if (request.resourceType() === 'image') {
-        if (response.status() >= 400) this.imageErrors.set(request.url(), `HTTP ${response.status()}`);
-        else this.imageErrors.delete(request.url());
+        // The page refers to the first address, even if the server redirected it.
+        for (let step: Request | null = request; step !== null; step = step.redirectedFrom()) {
+          this.imageStatuses.set(step.url(), response.status());
+        }
       }
     });
     page.on('requestfinished', async (request) => {
@@ -71,20 +84,22 @@ export class AemPage {
       const reason = request.failure()?.errorText ?? 'network error';
       // ERR_ABORTED means the page replaced the image, not that it is broken.
       if (request.resourceType() === 'image' && !reason.includes('ERR_ABORTED')) {
-        this.imageErrors.set(request.url(), reason);
         this.loadedImages.delete(request.url());
       }
     });
   }
 
+  log(message: string): void {
+    console.log(`${this.label} ${message}`);
+  }
+
   /** Opens the page, signing in first if that is needed. Throws if it fails. */
   async open(url: string): Promise<void> {
     const deadline = Date.now() + SIGN_IN_LIMIT_MS;
-    this.imageErrors.clear();
 
     for (;;) {
       this.downloadedOnPage.clear();
-      await this.page.goto(url, { waitUntil: 'domcontentloaded' });
+      await this.goTo(url);
       // Some pages never finish loading because of one slow third-party script.
       await this.page.waitForLoadState('load', { timeout: 30_000 }).catch(() => undefined);
       await this.page.waitForTimeout(1_500);
@@ -95,6 +110,23 @@ export class AemPage {
     }
 
     await this.assertStillOnPage(url);
+  }
+
+  /**
+   * Opens the address. If the tab was still finishing an earlier navigation, for example after a
+   * Next topic click, that one can interrupt the new one. Then it may settle first, and the address is opened again.
+   */
+  private async goTo(url: string): Promise<void> {
+    for (let interruptions = 0; ; interruptions++) {
+      try {
+        await this.page.goto(url, { waitUntil: 'domcontentloaded' });
+        return;
+      } catch (error) {
+        const interrupted = error instanceof Error && /interrupted by another navigation|net::ERR_ABORTED/i.test(error.message);
+        if (!interrupted || interruptions === MAX_INTERRUPTIONS || this.page.isClosed()) throw error;
+        await this.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+      }
+    }
   }
 
   /** Throws unless the tab is showing the requested page, successfully loaded. */
@@ -203,9 +235,15 @@ export class AemPage {
     return [...this.downloadedOnPage].filter((url) => !known.has(url));
   }
 
-  /** Why the browser could not download this image, if it failed. */
-  imageError(imageUrl: string): string | undefined {
-    return this.imageErrors.get(withoutHash(imageUrl));
+  /** Whether the image really works. An image whose URL is not allowed fails anyway, so it is not requested. */
+  async imageAvailability(image: ImageInfo): Promise<Availability> {
+    if (image.url === '') return notChecked('There is no URL to open');
+    return isAllowedUrl(image.url) ? this.probe.image(image) : this.probe.shownByBrowser(image);
+  }
+
+  /** Whether the PDF really exists. It is read in memory, and the browser tab does not change. */
+  async pdfAvailability(url: string): Promise<Availability> {
+    return isAllowedUrl(url) ? this.probe.pdf(url) : notChecked('The URL fails the image and PDF rule, so it was not opened');
   }
 
   /** Finds links and buttons that offer a PDF. Nothing is clicked or downloaded. */
@@ -301,27 +339,41 @@ export class AemPage {
   /** Signs in automatically when that is safe and possible; otherwise waits for a person. */
   private async signIn(url: string, reason: string, deadline: number): Promise<void> {
     const origin = this.requireApprovedLoginPage(url);
+    const failure = this.loginGate.failure();
+    if (failure !== undefined) {
+      throw new PageError('SIGN-IN FAILED', `Sign-in already failed for another guide in this run, so it was not tried again: ${failure}`);
+    }
 
     let why = this.login.credentialsProblem;
     if (this.login.credentials !== undefined) {
       if (new URL(this.page.url()).origin !== origin) {
         why = 'this login uses SSO on another website';
       } else if (this.autoLoginTried) {
-        why = 'automatic login was already used once in this run';
+        why = 'automatic login was already used once for this guide';
       } else {
         this.autoLoginTried = true;
-        const outcome = await logIn(this.page, origin, this.login.credentials, () =>
-          this.onLoginPage([origin, new URL(url).origin]),
-        );
-        if (outcome.result === 'signed-in') {
-          console.log('Automatic AEM login completed.');
-          return;
+        const notNow = await this.loginGate.whyNotNow();
+        if (notNow === undefined) {
+          const outcome = await logIn(this.page, origin, this.login.credentials, () =>
+            this.onLoginPage([origin, new URL(url).origin]),
+          );
+          if (outcome.result === 'signed-in') {
+            this.loginGate.record('signed-in');
+            this.log('Automatic AEM login completed.');
+            return;
+          }
+          if (outcome.result !== 'manual') {
+            const title = outcome.result === 'unsafe' ? 'Automatic login was stopped. ' : '';
+            this.loginGate.record('failed', `${title}${outcome.message}`);
+            throw new PageError('SIGN-IN FAILED', `${title}${outcome.message}`);
+          }
+          this.loginGate.record('manual', outcome.message);
+          why = outcome.message;
+        } else {
+          const failed = this.loginGate.failure();
+          if (failed !== undefined) throw new PageError('SIGN-IN FAILED', failed);
+          why = notNow;
         }
-        if (outcome.result !== 'manual') {
-          const title = outcome.result === 'unsafe' ? 'Automatic login was stopped. ' : '';
-          throw new PageError('SIGN-IN FAILED', `${title}${outcome.message}`);
-        }
-        why = outcome.message;
       }
     }
     await this.waitForSignIn(url, reason, why, deadline);
@@ -354,9 +406,9 @@ export class AemPage {
     console.log(
       [
         '',
-        `SIGN-IN NEEDED: ${reason}`,
+        `${this.label} SIGN-IN NEEDED: ${reason}`,
         `Manual sign-in is used instead of automatic login: ${why}.`,
-        'Sign in using the open Microsoft Edge test window. The test then continues by itself (10-minute limit).',
+        'Sign in using the open Microsoft Edge test window of this guide. Each guide has its own session. The test then continues by itself (10-minute limit).',
         'If nothing happens after sign-in, open the guide page again in the same tab.',
         '',
       ].join('\n'),
@@ -366,7 +418,9 @@ export class AemPage {
     let clearChecks = 0;
     while (clearChecks < 3) {
       if (Date.now() > deadline) {
-        throw new PageError('SIGN-IN FAILED', 'Sign-in was not completed within the time limit');
+        const message = 'Sign-in was not completed within the time limit';
+        this.loginGate.record('failed', message);
+        throw new PageError('SIGN-IN FAILED', message);
       }
       await this.page.waitForTimeout(1_000);
       clearChecks = (await this.loginReason(url)) === undefined ? clearChecks + 1 : 0;
@@ -411,9 +465,4 @@ function withoutHash(url: string): string {
 function sameHost(a: string, b: string): boolean {
   const host = (value: string) => (URL.canParse(value) ? new URL(value).host.replace(/^www\./, '') : '');
   return host(a) === host(b);
-}
-
-/** Ignores harmless differences: letter case, a trailing slash and ".html". */
-export function comparablePath(url: URL): string {
-  return url.pathname.toLowerCase().replace(/\/$/, '').replace(/\.html$/, '');
 }

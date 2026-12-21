@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 /** The only site this project checks. */
-export const TEST_AUTHOR_ORIGIN = 'https://testauthor.benq.com';
+export const TEST_AUTHOR_ORIGIN = 'https://staging-guide.benq.com';
 
 const MAX_PROBLEMS_SHOWN = 10;
 
@@ -48,6 +48,39 @@ export function readUrlList(file: string = URL_LIST_FILE): string[] {
   return [...urls];
 }
 
+const RUN_URLS_ENV = 'DYNAMIC_MEDIA_URLS';
+/** Windows does not accept a longer environment variable. */
+const MAX_ENV_LENGTH = 30_000;
+
+export interface RunUrls {
+  urls: string[];
+  /** Why urls.txt cannot be used. */
+  problem?: string;
+}
+
+/**
+ * The URLs of this run. Playwright loads the test file again in every worker, and a new worker starts
+ * after each failed test. The main process reads urls.txt once and hands the list on, so
+ * editing urls.txt during a run cannot give the workers a different list.
+ */
+export function readRunUrls(): RunUrls {
+  const isWorker = process.env['TEST_WORKER_INDEX'] !== undefined;
+  const handedOn = process.env[RUN_URLS_ENV];
+  if (isWorker && handedOn) return JSON.parse(handedOn) as RunUrls;
+
+  let result: RunUrls;
+  try {
+    result = { urls: readUrlList() };
+  } catch (error) {
+    result = { urls: [], problem: error instanceof Error ? error.message : String(error) };
+  }
+  if (!isWorker) {
+    const text = JSON.stringify(result);
+    process.env[RUN_URLS_ENV] = text.length <= MAX_ENV_LENGTH ? text : '';
+  }
+  return result;
+}
+
 /** Why a line is not a Test Author guide page. The line itself is not repeated, in case it holds a credential. */
 function findProblem(line: string): string | undefined {
   if (!URL.canParse(line)) return 'not a full URL';
@@ -58,6 +91,6 @@ function findProblem(line: string): string | undefined {
     return `${site} is not Test Author (${TEST_AUTHOR_ORIGIN})`;
   }
   if (url.pathname.startsWith('/editor.html/')) return 'remove "/editor.html" from the URL';
-  if (!url.pathname.startsWith('/content/')) return 'the path must start with /content/';
+
   return undefined;
 }
