@@ -10,20 +10,27 @@ export default defineConfig({
   // Do not keep per-test output, which could contain page content.
   preserveOutput: 'never',
 
-  // One browser, one website at a time.
-  fullyParallel: false,
-  workers: 1,
+  // Every URL in urls.txt is its own test. Up to three run at the same time, each in its own session.
+  fullyParallel: true,
+  workers: 3,
 
   // Transient failures will be retried inside the framework,
   // so the original failure information is kept.
   retries: 0,
 
-  // No overall limit, because one run may cover about 120 websites.
+  // No overall limit, because one guide may have more than a hundred topics.
   // Individual actions and navigations are limited below.
   timeout: 0,
 
-  // Short terminal output, then open the HTML report in the configured Edge profile.
-  reporter: [['list'], ['./utils/openReport.ts']],
+  // Chooses this run's own report file, and the folder for the workers' results, before the tests start.
+  globalSetup: './utils/globalSetup.ts',
+
+  // The order matters: the workers' results are combined into one HTML report, and only then is it opened in Edge.
+  reporter: [
+    ['list'],
+    ['./utils/combinedReport.ts'],
+    ['./utils/openReport.ts'],
+  ],
 
   // Prevent Playwright from collecting any Git information.
   captureGitInfo: { commit: false, diff: false },

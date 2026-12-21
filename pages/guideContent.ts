@@ -137,7 +137,7 @@ export function readImages(elements: Element[]): ImageInfo[] {
         url: el.currentSrc,
         pendingUrl: absolute(pending, el),
         description: clean(el.alt).slice(0, 200),
-        loadState: !el.complete ? 'loading' : el.naturalWidth > 0 ? 'loaded' : 'failed',
+        loadState: !el.complete ? 'loading' : el.naturalWidth > 0 && el.naturalHeight > 0 ? 'loaded' : 'failed',
         sharedUi,
       });
       continue;
@@ -174,4 +174,36 @@ export function readImages(elements: Element[]): ImageInfo[] {
     }
   }
   return images;
+}
+
+/**
+ * Describes what the topic shows besides its heading. Runs inside the browser page and only reads it.
+ * Hidden text, for example in a closed accordion, still counts as content.
+ * Returns an empty `content` only when nothing meaningful is there.
+ */
+export function readTopicBody(
+  container: Element,
+  { heading, body }: { heading: string; body: string },
+): { headingVisible: boolean; content: string } {
+  // Shared page UI inside the topic area, which is the same on every topic.
+  const SHARED_UI =
+    'script, style, template, noscript, button, [role="button"], nav, [role="navigation"], [role="toolbar"], .cmp-breadcrumb, .topic-renderer__toolbar';
+  const MEDIA = 'img, picture, svg, video, audio, iframe, object, embed, canvas, input[type="image"]';
+
+  const title = container.querySelector(heading);
+  const headingVisible = title !== null && (title.textContent ?? '').trim() !== '' && title.checkVisibility();
+  const area = container.querySelector(body);
+  if (area === null) return { headingVisible, content: 'the topic body area was not found' };
+
+  const counts = (el: Element) => el.closest(SHARED_UI) === null && (title === null || !title.contains(el));
+  const walker = document.createTreeWalker(area, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    const text = (node.textContent ?? '').replace(/[\s ​-‍﻿]+/g, ' ').trim();
+    if (text !== '' && node.parentElement !== null && counts(node.parentElement)) {
+      return { headingVisible, content: `text "${text.slice(0, 40)}"` };
+    }
+  }
+  if ([...area.querySelectorAll('a[href]')].some(counts)) return { headingVisible, content: 'a link' };
+  if ([...area.querySelectorAll(MEDIA)].some(counts)) return { headingVisible, content: 'an image or other media' };
+  return { headingVisible, content: '' };
 }

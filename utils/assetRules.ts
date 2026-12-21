@@ -1,3 +1,5 @@
+import type { Availability, FailureReason } from './availability';
+
 export const ALLOWED_PREFIX = 'https://image.benq.com/';
 export const CLIENT_LIBRARY_PATH = '/etc.clientlibs/';
 
@@ -10,8 +12,10 @@ export const URL_RULES: Record<UrlRule, string> = {
 };
 
 /**
+ * PASS:       the URL is allowed, and the image or PDF was confirmed to work.
+ * FAIL:       the URL is not allowed, or the image or PDF is missing or broken.
  * ERROR:      there is no URL to check, because it is missing or unresolved.
- * UNVERIFIED: the URL is allowed, but the image was not confirmed to load.
+ * UNVERIFIED: the URL is allowed, but a timeout, sign-in or server problem prevented the check.
  */
 export type AssetStatus = 'PASS' | 'FAIL' | 'ERROR' | 'UNVERIFIED';
 export type AssetType = 'Image' | 'Background image' | 'Download PDF';
@@ -23,8 +27,14 @@ export interface AssetResult {
   status: AssetStatus;
   /** Alt text for an image, or the label of a PDF option. */
   description: string;
-  /** The rule that passed the asset; not set for other results. */
+  /** The URL rule that matched, whether or not the asset works. */
   rule?: UrlRule;
+  /** The result of the URL rules alone. */
+  urlCheck: 'PASS' | 'FAIL' | 'MISSING';
+  /** Whether the asset really works. */
+  availability: Availability;
+  /** The group this asset has in the report; not set for a passed asset. */
+  category?: FailureReason;
   /** What is wrong; empty when there is nothing to report. */
   issue: string;
 }
@@ -68,64 +78,74 @@ function ruleProblem(value: string): string {
 }
 
 /** Checks one guide-content image. Shared UI must be removed before calling this. */
-export function checkImage(image: ImageInfo, loadError: string | undefined): AssetResult {
-  const result = (status: AssetStatus, issue: string): AssetResult => ({
-    type: image.type,
-    url: image.url,
-    status,
-    description: image.description,
-    issue,
-  });
+export function checkImage(image: ImageInfo, availability: Availability): AssetResult {
+  const asset = { type: image.type, url: image.url, description: image.description };
   const pending = image.pendingUrl === '' ? '' : ` Declared URL, not used yet: ${image.pendingUrl}`;
 
   if (image.url === '') {
-    return result(
-      'ERROR',
-      pending === '' ? 'Image has no URL' : `Browser has not selected a URL.${pending}`,
-    );
+    return withoutUrl(asset, pending === '' ? 'Image has no URL' : `Browser has not selected a URL.${pending}`);
   }
   if (/^(data|blob):/i.test(image.url) && pending !== '') {
-    return result('ERROR', `Still showing a placeholder.${pending}`);
+    return withoutUrl(asset, `Still showing a placeholder.${pending}`);
   }
-
-  if (!URL.canParse(image.url)) return result('ERROR', 'Image URL is not valid, so it could not be resolved');
-
-  const failed = loadError !== undefined || image.loadState === 'failed';
-  const loadIssue = `Image failed to load${loadError === undefined ? '' : ` (${loadError})`}`;
-
-  const rule = matchUrlRule(image.url);
-  if (rule === undefined) {
-    const problem = ruleProblem(image.url);
-    return result('FAIL', failed ? `${problem}. ${loadIssue}` : problem);
-  }
-
-  const allowed = `The URL itself is allowed (${rule})`;
-  if (failed) return result('UNVERIFIED', `${loadIssue}. ${allowed}`);
-  if (image.loadState === 'loading') {
-    return result('UNVERIFIED', `Image did not finish loading. ${allowed}`);
-  }
-  // The client library rule requires proof that the image loaded.
-  if (image.loadState === 'unknown' && rule !== 'Dynamic Media') {
-    return result('UNVERIFIED', `Could not confirm that the image loaded. ${allowed}`);
-  }
-  return { ...result('PASS', ''), rule };
+  return judgeAsset(asset, availability);
 }
 
-/** Checks one Download PDF option with the same two rules as images. */
-export function checkPdf(pdf: PdfInfo): AssetResult {
+/** Checks one Download PDF option with the same two URL rules as images. */
+export function checkPdf(pdf: PdfInfo, availability: Availability): AssetResult {
   const asset = { type: 'Download PDF' as const, url: pdf.url, description: pdf.label };
-  if (pdf.url === '') {
+  return pdf.url === ''
+    ? withoutUrl(asset, 'The page does not expose the PDF URL. It is only known after clicking, which this test does not do')
+    : judgeAsset(asset, availability);
+}
+
+/** An asset that cannot be checked, because the page gives no usable URL. */
+export function withoutUrl(asset: Pick<AssetResult, 'type' | 'url' | 'description'>, issue: string): AssetResult {
+  return {
+    ...asset,
+    status: 'ERROR',
+    issue,
+    urlCheck: 'MISSING',
+    category: 'Missing or unresolved URL',
+    availability: notChecked('There is no URL to open'),
+  };
+}
+
+export function notChecked(reason: string): Availability {
+  return { result: 'Not checked', finalUrl: '', reason };
+}
+
+/** True when the URL can be opened and one of the rules allows it. */
+export function isAllowedUrl(value: string): boolean {
+  return URL.canParse(value) && matchUrlRule(value) !== undefined;
+}
+
+/** A correct URL alone is never enough: the asset passes only when it was confirmed to work. */
+function judgeAsset(
+  asset: Pick<AssetResult, 'type' | 'url' | 'description'>,
+  availability: Availability,
+): AssetResult {
+  if (!URL.canParse(asset.url)) return withoutUrl(asset, 'The URL is not valid, so it could not be resolved');
+
+  const rule = matchUrlRule(asset.url);
+  if (rule === undefined) {
+    const broken = availability.result === 'Not available' ? `. ${availability.reason}` : '';
     return {
       ...asset,
-      status: 'ERROR',
-      issue: 'The page does not expose the PDF URL. It is only known after clicking, which this test does not do',
+      status: 'FAIL',
+      issue: `${ruleProblem(asset.url)}${broken}`,
+      urlCheck: 'FAIL',
+      category: 'Incorrect Dynamic Media URL',
+      availability,
     };
   }
-  if (!URL.canParse(pdf.url)) {
-    return { ...asset, status: 'ERROR', issue: 'PDF URL is not valid, so it could not be resolved' };
-  }
-  const rule = matchUrlRule(pdf.url);
-  return rule === undefined
-    ? { ...asset, status: 'FAIL', issue: ruleProblem(pdf.url) }
-    : { ...asset, status: 'PASS', issue: '', rule };
+
+  const checked = { ...asset, rule, urlCheck: 'PASS' as const, availability };
+  if (availability.result === 'Available') return { ...checked, status: 'PASS', issue: '' };
+  return {
+    ...checked,
+    status: availability.result === 'Not available' ? 'FAIL' : 'UNVERIFIED',
+    issue: availability.reason,
+    category: availability.category ?? 'Network error or timeout',
+  };
 }
